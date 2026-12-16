@@ -22,6 +22,7 @@ from faster_whisper.audio import decode_audio
 import config
 import download_settings
 import gemini_settings
+import groq_limits
 import groq_settings
 import storage
 
@@ -871,12 +872,13 @@ def plan_groq_chunks(duration: float | None, chunk_seconds: float = GROQ_TARGET_
 
 
 def _groq_error_message(status: int, body: str) -> str:
-    detail = body.strip()[:300]
+    full_detail = body.strip()
     try:
         payload = json.loads(body)
-        detail = str(payload.get("error", {}).get("message", detail))[:300]
+        full_detail = str(payload.get("error", {}).get("message", full_detail))
     except (ValueError, AttributeError):
         pass
+    detail = full_detail[:300]
     if status in (401, 403):
         return "Groq rejected the API key. Check the key in Settings — it may be wrong, revoked, or out of credit."
     if status == 404:
@@ -886,13 +888,34 @@ def _groq_error_message(status: int, body: str) -> str:
     if status == 422:
         return f"Groq could not process this audio ({detail or 'unsupported media'})."
     if status == 429:
-        return "Groq is rate-limiting this key right now. Wait a minute and try again."
+        return groq_limits.describe(groq_limits.parse_rate_limit(full_detail))
     if 500 <= status <= 599:
         return "Groq had a server problem. Try again later."
     return f"Groq transcription failed (HTTP {status}: {detail or 'unknown error'})."
 
 
-def _post_groq_chunk(chunk_path: Path, model: str, language: str, api_key: str) -> dict[str, Any]:
+def _sleep_with_checks(seconds: float, on_tick: Any = None, cancel_check: Any = None) -> None:
+    """Sleep in short steps so a long quota wait still reacts to Cancel and keeps its countdown fresh."""
+    deadline = time.monotonic() + seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        if cancel_check:
+            cancel_check()
+        if on_tick:
+            on_tick(remaining)
+        time.sleep(min(5.0, remaining))
+
+
+def _post_groq_chunk(
+    chunk_path: Path,
+    model: str,
+    language: str,
+    api_key: str,
+    on_wait: Any = None,
+    cancel_check: Any = None,
+) -> dict[str, Any]:
     import httpx
 
     suffix = chunk_path.suffix.lower()
@@ -911,8 +934,10 @@ def _post_groq_chunk(chunk_path: Path, model: str, language: str, api_key: str) 
     last_error: Exception | None = None
     with chunk_path.open("rb") as handle:
         content = handle.read()
-    for attempt in range(GROQ_MAX_ATTEMPTS):
-        check = None
+    quota_waited = 0.0
+    quota_waits = 0
+    attempt = 0
+    while attempt < GROQ_MAX_ATTEMPTS:
         try:
             with httpx.Client(timeout=600.0) as client:
                 response = client.post(
@@ -923,17 +948,33 @@ def _post_groq_chunk(chunk_path: Path, model: str, language: str, api_key: str) 
                 )
             if response.status_code in (401, 403, 404, 413, 422):
                 raise RuntimeError(_groq_error_message(response.status_code, response.text))
-            if response.status_code == 429 or 500 <= response.status_code <= 599:
-                retry_after = response.headers.get("retry-after")
-                wait = _GROQ_RETRY_DELAYS[min(attempt, len(_GROQ_RETRY_DELAYS) - 1)]
+            if response.status_code == 429:
+                # Quota waits do not use up the attempts reserved for network and server errors:
+                # Groq tells us exactly how long to wait, so the job waits that long (within a cap).
+                detail = response.text
                 try:
-                    if retry_after is not None:
-                        wait = max(1.0, min(float(retry_after), 60.0))
-                except ValueError:
+                    detail = str(json.loads(response.text).get("error", {}).get("message", detail))
+                except (ValueError, AttributeError):
                     pass
+                info = groq_limits.parse_rate_limit(detail, response.headers.get("retry-after"))
+                fallback = _GROQ_RETRY_DELAYS[min(quota_waits, len(_GROQ_RETRY_DELAYS) - 1)]
+                wait = groq_limits.plan_wait(info, quota_waited, quota_waits, fallback)
+                if wait is None:
+                    raise RuntimeError(groq_limits.describe(info))
+                quota_waits += 1
+                quota_waited += wait
+                tick = (lambda remaining, info=info: on_wait(remaining, info)) if on_wait else None
+                _sleep_with_checks(wait, tick, cancel_check)
+                continue
+            if 500 <= response.status_code <= 599:
+                retry_after = groq_limits.parse_retry_after(response.headers.get("retry-after"))
+                wait = _GROQ_RETRY_DELAYS[min(attempt, len(_GROQ_RETRY_DELAYS) - 1)]
+                if retry_after is not None:
+                    wait = max(1.0, min(retry_after, 60.0))
                 last_error = RuntimeError(_groq_error_message(response.status_code, response.text))
-                if attempt < GROQ_MAX_ATTEMPTS - 1:
-                    time.sleep(wait)
+                attempt += 1
+                if attempt < GROQ_MAX_ATTEMPTS:
+                    _sleep_with_checks(wait, None, cancel_check)
                     continue
                 raise last_error
             response.raise_for_status()
@@ -941,12 +982,13 @@ def _post_groq_chunk(chunk_path: Path, model: str, language: str, api_key: str) 
             if not isinstance(parsed, dict):
                 raise RuntimeError("Groq returned an invalid transcript payload.")
             return parsed
-        except RuntimeError:
+        except (RuntimeError, JobCancelled):
             raise
         except Exception as exc:
             last_error = exc
-            if attempt < GROQ_MAX_ATTEMPTS - 1:
-                time.sleep(_GROQ_RETRY_DELAYS[min(attempt, len(_GROQ_RETRY_DELAYS) - 1)])
+            attempt += 1
+            if attempt < GROQ_MAX_ATTEMPTS:
+                _sleep_with_checks(_GROQ_RETRY_DELAYS[min(attempt - 1, len(_GROQ_RETRY_DELAYS) - 1)], None, cancel_check)
     raise RuntimeError(f"Could not reach Groq: {last_error}") from last_error
 
 
@@ -1049,7 +1091,13 @@ def prepare_groq_chunks(path: Path, directory: Path) -> list[tuple[Path, float]]
     return chunks
 
 
-def groq_transcribe(path: Path, language: str, model: str, progress_callback: Any = None) -> dict[str, Any]:
+def groq_transcribe(
+    path: Path,
+    language: str,
+    model: str,
+    progress_callback: Any = None,
+    cancel_check: Any = None,
+) -> dict[str, Any]:
     if not groq_settings.is_configured():
         raise RuntimeError("Add your Groq API key in Settings to use Groq transcription.")
     selected_model = groq_settings.normalize_groq_model_id(model or groq_settings.get_groq_model())
@@ -1071,8 +1119,18 @@ def groq_transcribe(path: Path, language: str, model: str, progress_callback: An
     try:
         for position, (chunk_path, offset) in enumerate(chunks):
             report(position, f"Sending section {position + 1} of {len(chunks)} to Groq…")
+
+            def on_wait(remaining: float, info: Any, position: int = position) -> None:
+                report(
+                    position,
+                    f"{groq_limits.wait_label(info)}. Sending section {position + 1} of {len(chunks)} "
+                    f"in {groq_limits.format_clock(remaining)}…",
+                )
+
             try:
-                payload = _post_groq_chunk(chunk_path, selected_model, language, api_key)
+                payload = _post_groq_chunk(chunk_path, selected_model, language, api_key, on_wait, cancel_check)
+            except JobCancelled:
+                raise
             except Exception as exc:
                 label = f"section {position + 1} ({format_duration(offset)})"
                 raise RuntimeError(f"Groq transcription failed for {label}: {exc}") from exc
@@ -1377,7 +1435,10 @@ def run_job(
                 # Cloud-only jobs fail honestly: there is no second provider to fall back to.
                 check_cancelled(job_id)
                 if cloud_provider == "groq":
-                    result = groq_transcribe(normalized_path, language, groq_model, report_transcription)
+                    result = groq_transcribe(
+                        normalized_path, language, groq_model, report_transcription,
+                        cancel_check=lambda: check_cancelled(job_id),
+                    )
                 else:
                     result = gemini_transcribe(normalized_path, language, report_transcription)
             else:

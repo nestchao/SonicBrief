@@ -2404,3 +2404,168 @@ button, input { font: inherit; }
   width: .85rem;
   height: .85rem;
 }
+
+/* ---------------------------------------------------------------------------
+   Workspace polish: status badges, export menu, clickable timestamps,
+   transcript search highlights, dismissible messages, failed-job actions.
+   --------------------------------------------------------------------------- */
+
+.sonic-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: .28rem;
+  padding: .08rem .42rem;
+  border-radius: 999px;
+  color: #6b7283;
+  background: #f1f3f8;
+  font-size: .58rem;
+  font-weight: 650;
+  line-height: 1.5;
+  text-transform: none;
+  white-space: nowrap;
+}
+
+.sonic-status-badge svg { width: .62rem; height: .62rem; }
+.sonic-status-dot { width: .38rem; height: .38rem; border-radius: 999px; background: currentColor; }
+.sonic-status-badge.is-completed { color: #23775a; background: #e9f7f0; }
+.sonic-status-badge.is-processing { color: var(--primary); background: #efecff; }
+.sonic-status-badge.is-queued { color: #8a6417; background: #fff6e2; }
+.sonic-status-badge.is-failed { color: #b3263e; background: #fff0f2; }
+.sonic-status-badge.is-cancelled { color: #6b7283; background: #f1f3f8; }
+
+.sonic-recent-copy small {
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  text-transform: none;
+}
+
+.sonic-recent-copy small > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sonic-job-state { text-transform: none; }
+
+.sonic-job-heading h1 {
+  font-size: clamp(1.3rem, 2.2vw, 1.7rem);
+  line-height: 1.25;
+  letter-spacing: -.03em;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.sonic-job-meta a {
+  padding: .27rem .55rem;
+  border: 1px solid #ded7ff;
+  border-radius: 999px;
+  color: var(--primary);
+  background: #f7f5ff;
+  font-size: .61rem;
+  font-weight: 650;
+  text-decoration: none;
+}
+
+.sonic-job-meta a:hover { background: #efecff; }
+
+.sonic-global-message {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: .8rem;
+}
+
+.sonic-global-message button {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 1.4rem;
+  height: 1.4rem;
+  border: 0;
+  border-radius: .4rem;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+  opacity: .7;
+}
+
+.sonic-global-message button:hover { opacity: 1; background: rgb(0 0 0 / .05); }
+.sonic-global-message button svg { width: .8rem; height: .8rem; }
+
+.sonic-tab-count {
+  margin-left: .35rem;
+  padding: 0 .36rem;
+  border-radius: 999px;
+  color: #7b8191;
+  background: #f1f3f8;
+  font-size: .58rem;
+  font-weight: 650;
+}
+
+.sonic-tab-count:empty { display: none; }
+
+.sonic-summary-head-actions {
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+}
+
+button.sonic-timestamp-chip {
+  border: 0;
+  cursor: pointer;
+  transition: background-color .15s ease, color .15s ease;
+}
+
+button.sonic-timestamp-chip:hover,
+button.sonic-timestamp-chip:focus-visible {
+  color: white;
+  background: var(--primary);
+  outline: none;
+}
+
+.sonic-search-field button {
+  display: grid;
+  place-items: center;
+  padding: .15rem;
+  border: 0;
+  border-radius: .3rem;
+  color: #999fad;
+  background: transparent;
+  cursor: pointer;
+}
+
+.sonic-search-field button:hover { color: #424958; background: #eef0f5; }
+
+.sonic-transcript mark {
+  padding: 0 .08rem;
+  border-radius: .2rem;
+  color: inherit;
+  background: #ffe7a3;
+}
+
+.sonic-transcript article {
+  padding-inline: .55rem;
+  border-radius: .5rem;
+  transition: background-color .4s ease;
+}
+
+.sonic-transcript article.is-focused {
+  background: #f0edff;
+  box-shadow: inset 3px 0 0 var(--primary);
+}
+
+.sonic-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .45rem;
+  margin-top: .8rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sonic-transcript article,
+  button.sonic-timestamp-chip { transition: none; }
+}

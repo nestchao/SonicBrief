@@ -121,6 +121,7 @@ class ProcessingPipeline @Inject constructor(
                     displayName = audio.displayName,
                     durationMs = audio.durationMs ?: job.durationMs,
                     languageHint = job.transcriptLanguage,
+                    onWait = { label -> report(JobStage.UPLOADING, label, Bands.ACQUIRE_END + 2) },
                 ) { stage, percent ->
                     when (stage) {
                         GroqTranscriber.Stage.PREPARING ->

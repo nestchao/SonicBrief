@@ -26,6 +26,7 @@ class GroqTranscriber @Inject constructor(
         displayName: String,
         durationMs: Long?,
         languageHint: String,
+        onWait: suspend (label: String) -> Unit = {},
         onStage: suspend (stage: Stage, percent: Int) -> Unit = { _, _ -> },
     ): TranscriptionResult {
         require(GroqModels.isValidName(model)) { "Unknown Groq model: $model" }
@@ -34,7 +35,7 @@ class GroqTranscriber @Inject constructor(
         try {
             if (chunks.size == 1 && !chunks[0].temporary) {
                 onStage(Stage.UPLOADING, 0)
-                val parsed = requestChunk(apiKey, model, chunks[0], languageHint)
+                val parsed = requestChunk(apiKey, model, chunks[0], languageHint, onWait)
                 onStage(Stage.TRANSCRIBING, 100)
                 val validated = GroqChunkPlanner.validate(
                     parsed.segments.map { ParsedSegment(it.startSeconds, it.endSeconds, it.text) },
@@ -49,7 +50,9 @@ class GroqTranscriber @Inject constructor(
             var language = "und"
             chunks.forEachIndexed { position, slice ->
                 onStage(Stage.UPLOADING, position * 100 / chunks.size)
-                val parsed = requestChunk(apiKey, model, slice, languageHint)
+                val parsed = requestChunk(apiKey, model, slice, languageHint) { label ->
+                    onWait("Section ${position + 1} of ${chunks.size}: $label")
+                }
                 if (language == "und") language = parsed.language
                 val validated = GroqChunkPlanner.validate(
                     parsed.segments.map { ParsedSegment(it.startSeconds, it.endSeconds, it.text) },
@@ -71,13 +74,14 @@ class GroqTranscriber @Inject constructor(
         model: String,
         slice: GroqChunkFile,
         languageHint: String,
+        onWait: suspend (label: String) -> Unit,
     ): GroqTranscription {
         var lastFailure: Throwable? = null
         // Transport-level retries already happen inside GroqApi; this loop only gives a chunk
         // one extra chance before the job fails with an explicit chunk reference.
         repeat(MAX_CHUNK_ATTEMPTS) {
             try {
-                val result = api.transcribeVerbose(apiKey, slice.file, slice.mimeType, model, languageHint)
+                val result = api.transcribeVerbose(apiKey, slice.file, slice.mimeType, model, languageHint, onWait)
                 if (result.segments.isNotEmpty()) return result
                 lastFailure = IOException("Groq returned an empty transcript for this section.")
             } catch (cancel: CancellationException) {

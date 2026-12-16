@@ -114,6 +114,13 @@ class ProcessingWorker @AssistedInject constructor(
                 store.fail(jobId, "groq_key", GroqErrors.userMessage(rejected))
                 pipeline.discardLocalSource(localPath)
                 Result.failure()
+            } else if (rejected.statusCode == 429) {
+                // GroqApi already waited out every limit short enough to wait for. Running the
+                // whole job again would upload the same audio into the same limit, so stop here
+                // and say which limit it was and when the key can send again.
+                store.fail(jobId, "groq_rate_limit", GroqErrors.userMessage(rejected))
+                pipeline.discardLocalSource(localPath)
+                Result.failure()
             } else {
                 handleFailure(jobId, localPath, rejected)
             }

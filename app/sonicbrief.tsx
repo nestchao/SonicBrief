@@ -2,9 +2,9 @@
 
 import { type FormEvent, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  AudioLines, Check, CirclePlay, FileAudio, FileText, FileVideo, MoreVertical,
+  AudioLines, Check, ChevronDown, CirclePlay, Download, FileAudio, FileText, FileVideo, MoreVertical,
   Languages, LoaderCircle, Mic2, MonitorDot, RefreshCw,
-  Copy, History, Pencil, RotateCcw, Search, Sparkles, Trash2, UploadCloud, Video, X,
+  Copy, History, Pencil, Plus, RotateCcw, Search, Sparkles, Trash2, UploadCloud, Video, X,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -38,7 +38,7 @@ type CloudProvider = "local" | "gemini" | "groq";
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://127.0.0.1:7860";
 const stages = [
   { key: "acquire", label: "Get audio", icon: FileAudio },
-  { key: "transcribe", label: "Local Whisper", icon: AudioLines },
+  { key: "transcribe", label: "Transcribe", icon: AudioLines },
   { key: "diarize", label: "Identify speakers", icon: Mic2 },
   { key: "summarize", label: "Create summary", icon: Sparkles },
 ];
@@ -97,13 +97,79 @@ function sourceLabel(source: JobSource) {
   return labels[source] ?? "Online media";
 }
 
-function renderInlineMarkdown(text: string): ReactNode[] {
+const LANGUAGE_NAMES: Record<string, string> = {
+  en: "English", zh: "Chinese", "zh-cn": "Chinese", "zh-tw": "Chinese", ms: "Malay", ja: "Japanese",
+  ko: "Korean", id: "Indonesian", english: "English", chinese: "Chinese", malay: "Malay",
+  japanese: "Japanese", korean: "Korean", indonesian: "Indonesian", und: "Unknown language",
+};
+
+function languageLabel(value?: string | null) {
+  if (!value) return "";
+  return LANGUAGE_NAMES[value.trim().toLowerCase()] ?? value;
+}
+
+// "local-whisper/cuda/float16" -> "Local Whisper · GPU", "groq/whisper-large-v3-turbo" -> "Groq · whisper-large-v3-turbo".
+function engineLabel(value?: string | null) {
+  if (!value) return "";
+  const [provider, ...rest] = value.split("/");
+  if (provider === "local-whisper") return "Local Whisper · " + (rest[0] === "cuda" ? "GPU" : "CPU");
+  if (provider === "groq") return "Groq · " + (rest.join("/") || "Whisper");
+  if (provider.startsWith("gemini")) return "Gemini" + (rest.length ? " · " + rest.join("/") : "");
+  return value;
+}
+
+const STATUS_LABELS: Record<JobStatus, string> = {
+  queued: "Queued", processing: "Processing", completed: "Done", failed: "Failed", cancelled: "Cancelled",
+};
+
+function StatusBadge({ status }: { status: JobStatus }) {
+  return (
+    <span className={"sonic-status-badge is-" + status}>
+      {status === "processing" ? <LoaderCircle className="animate-spin" aria-hidden="true" /> : <span className="sonic-status-dot" aria-hidden="true" />}
+      {STATUS_LABELS[status] ?? status}
+    </span>
+  );
+}
+
+function highlightMatches(text: string, query: string): ReactNode {
+  const needle = query.trim();
+  if (!needle) return text;
+  const lower = text.toLowerCase();
+  const target = needle.toLowerCase();
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  let found = lower.indexOf(target);
+  while (found !== -1) {
+    if (found > cursor) parts.push(text.slice(cursor, found));
+    parts.push(<mark key={found}>{text.slice(found, found + needle.length)}</mark>);
+    cursor = found + needle.length;
+    found = lower.indexOf(target, cursor);
+  }
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return parts;
+}
+
+function isGroqQuotaError(error?: string | null) {
+  return Boolean(error && /Groq/.test(error) && /(limit for this key|rate-limiting|only allows)/.test(error));
+}
+
+type SeekHandler = (seconds: number) => void;
+
+function renderInlineMarkdown(text: string, onSeek?: SeekHandler): ReactNode[] {
   const tokens = text.split(/(\*\*[^*]+\*\*|__[^_]+__|`[^`]+`|\*[^*]+\*|_[^_]+_|\[\d+(?:\.\d+)?s\])/g);
   return tokens.map((token, index) => {
     if (/^\*\*[^*]+\*\*$/.test(token) || /^__[^_]+__$/.test(token)) return <strong key={token + "-" + index}>{token.slice(2, -2)}</strong>;
     if (/^`[^`]+`$/.test(token)) return <code key={token + "-" + index}>{token.slice(1, -1)}</code>;
     if (/^\*[^*]+\*$/.test(token) || /^_[^_]+_$/.test(token)) return <em key={token + "-" + index}>{token.slice(1, -1)}</em>;
-    if (/^\[\d+(?:\.\d+)?s\]$/.test(token)) return <span className="sonic-timestamp-chip" key={token + "-" + index}>{token.slice(1, -1)}</span>;
+    if (/^\[\d+(?:\.\d+)?s\]$/.test(token)) {
+      const seconds = Number.parseFloat(token.slice(1, -2));
+      if (!onSeek) return <span className="sonic-timestamp-chip" key={token + "-" + index}>{token.slice(1, -1)}</span>;
+      return (
+        <button type="button" className="sonic-timestamp-chip" key={token + "-" + index} onClick={() => onSeek(seconds)} title={"Show " + formatTime(seconds) + " in the transcript"}>
+          {formatTime(seconds)}
+        </button>
+      );
+    }
     return token;
   });
 }
@@ -120,7 +186,7 @@ function isMarkdownBlockStart(line: string) {
     || /^\s*>\s?/.test(line);
 }
 
-function SummaryMarkdown({ content }: { content: string }) {
+function SummaryMarkdown({ content, onSeek }: { content: string; onSeek?: SeekHandler }) {
   const lines = content.replace(/\r\n?/g, "\n").trim().split("\n");
   const blocks: ReactNode[] = [];
   let index = 0;
@@ -133,7 +199,7 @@ function SummaryMarkdown({ content }: { content: string }) {
     if (heading) {
       const level = Math.min(heading[1].length, 4);
       const Heading = level <= 2 ? "h3" : "h4";
-      blocks.push(<Heading className={"sonic-summary-heading is-level-" + level} key={"heading-" + index}>{renderInlineMarkdown(heading[2])}</Heading>);
+      blocks.push(<Heading className={"sonic-summary-heading is-level-" + level} key={"heading-" + index}>{renderInlineMarkdown(heading[2], onSeek)}</Heading>);
       index += 1;
       continue;
     }
@@ -157,7 +223,7 @@ function SummaryMarkdown({ content }: { content: string }) {
         index += 1;
       }
       const List = orderedList ? "ol" : "ul";
-      blocks.push(<List key={"list-" + index}>{items.map((item, itemIndex) => <li key={item + "-" + itemIndex}>{renderInlineMarkdown(item)}</li>)}</List>);
+      blocks.push(<List key={"list-" + index}>{items.map((item, itemIndex) => <li key={item + "-" + itemIndex}>{renderInlineMarkdown(item, onSeek)}</li>)}</List>);
       continue;
     }
 
@@ -167,7 +233,7 @@ function SummaryMarkdown({ content }: { content: string }) {
         quoteLines.push(lines[index].trim().replace(/^>\s?/, ""));
         index += 1;
       }
-      blocks.push(<blockquote key={"quote-" + index}>{renderInlineMarkdown(joinMarkdownLines(quoteLines))}</blockquote>);
+      blocks.push(<blockquote key={"quote-" + index}>{renderInlineMarkdown(joinMarkdownLines(quoteLines), onSeek)}</blockquote>);
       continue;
     }
 
@@ -177,7 +243,7 @@ function SummaryMarkdown({ content }: { content: string }) {
       paragraphLines.push(lines[index].trim());
       index += 1;
     }
-    blocks.push(<p key={"paragraph-" + index}>{renderInlineMarkdown(joinMarkdownLines(paragraphLines))}</p>);
+    blocks.push(<p key={"paragraph-" + index}>{renderInlineMarkdown(joinMarkdownLines(paragraphLines), onSeek)}</p>);
   }
 
   return <div className="sonic-summary-content">{blocks}</div>;
@@ -196,7 +262,10 @@ export function SonicBriefApp() {
   const [showPipelineDetails, setShowPipelineDetails] = useState(false);
   const [summaryStyle, setSummaryStyle] = useState<SummaryStyle>("standard");
   const [summaryCustomInstructions, setSummaryCustomInstructions] = useState("");
+  const [summaryCopied, setSummaryCopied] = useState(false);
+  const [focusedSegment, setFocusedSegment] = useState<number | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const transcriptRef = useRef<HTMLDivElement>(null);
   const hasPendingJobs = jobs.some((job) => ["queued", "processing"].includes(job.status));
   const loadHealth = useCallback(async () => { try { const response = await fetch(`${API_BASE}/api/health`); if (!response.ok) throw new Error("Backend unavailable"); setHealth(await response.json()); } catch { setHealth(null); } }, []);
   const loadJobs = useCallback(async () => { try { const response = await fetch(`${API_BASE}/api/jobs?limit=200`); if (!response.ok) return; const data = (await response.json()) as Job[]; setJobs(data); setActiveJob((current) => current ?? data[0] ?? null); } catch {} }, []);
@@ -218,7 +287,23 @@ export function SonicBriefApp() {
     if (!health || diarizeTouched) return;
     setDiarize(Boolean(health.diarization_configured));
   }, [health?.diarization_configured, diarizeTouched]);
-  useEffect(() => { setResultTab("summary"); setTranscriptQuery(""); setShowPipelineDetails(false); }, [activeJob?.id]);
+  useEffect(() => { setResultTab("summary"); setTranscriptQuery(""); setShowPipelineDetails(false); setFocusedSegment(null); }, [activeJob?.id]);
+  useEffect(() => {
+    if (!newTaskOpen && !historyOpen) return;
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { setNewTaskOpen(false); setHistoryOpen(false); } };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [newTaskOpen, historyOpen]);
+  useEffect(() => {
+    if (!message || messageType !== "success") return;
+    const timer = window.setTimeout(() => setMessage(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [message, messageType]);
+  useEffect(() => {
+    if (resultTab !== "transcript" || focusedSegment === null) return;
+    const row = transcriptRef.current?.querySelector<HTMLElement>(`[data-segment="${focusedSegment}"]`);
+    row?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [resultTab, focusedSegment]);
   useEffect(() => {
     const savedStyle = window.localStorage.getItem("sonicbrief-summary-style") as SummaryStyle | null;
     if (savedStyle && SUMMARY_STYLE_OPTIONS.some((item) => item.value === savedStyle)) setSummaryStyle(savedStyle);
@@ -239,7 +324,7 @@ export function SonicBriefApp() {
   }, [jobs, historyQuery, creatorFilter]);
   const filteredTranscript = useMemo(() => {
     const query = transcriptQuery.trim().toLowerCase();
-    const segments = activeJob?.transcript ?? [];
+    const segments = (activeJob?.transcript ?? []).map((segment, index) => ({ ...segment, index }));
     if (!query) return segments;
     return segments.filter((segment) => [segment.text, segment.speaker ?? "", formatTime(segment.start)].join(" ").toLowerCase().includes(query));
   }, [activeJob?.transcript, transcriptQuery]);
@@ -341,6 +426,34 @@ export function SonicBriefApp() {
     catch { setMessage("Could not copy the transcript. Check your browser clipboard permissions."); }
   }
 
+  function seekTranscript(seconds: number) {
+    const segments = activeJob?.transcript ?? [];
+    if (!segments.length) return;
+    let target = 0;
+    segments.forEach((segment, index) => { if (segment.start <= seconds + 0.05) target = index; });
+    setTranscriptQuery("");
+    setFocusedSegment(target);
+    setResultTab("transcript");
+  }
+
+  async function copySummary() {
+    if (!activeJob?.summary) return;
+    try { await navigator.clipboard.writeText(activeJob.summary); setSummaryCopied(true); window.setTimeout(() => setSummaryCopied(false), 1800); }
+    catch { setMessageType("error"); setMessage("Could not copy the summary. Check your browser clipboard permissions."); }
+  }
+
+  async function retryJob(job: Job, provider: CloudProvider = cloudProvider) {
+    if (!job.source_url) { setMessage(null); setNewTaskOpen(true); return; }
+    setLoading(true); setMessageType("error"); setMessage(null);
+    try {
+      const body = new FormData(); body.set("model_name", model); body.set("language", language); body.set("diarize", String(diarize)); body.set("generate_summary", "true"); body.set("allow_gemini_fallback", "true"); body.set("cloud_provider", provider); body.set("groq_model", groqModel); body.set("summary_language", "zh-CN"); body.set("summary_style", summaryStyle); body.set("summary_custom_instructions", summaryCustomInstructions.trim()); body.set("url", job.source_url);
+      const response = await fetch(`${API_BASE}/api/jobs/url`, { method: "POST", body }); const data = await response.json().catch(() => ({})); if (!response.ok) throw new Error(data.detail ?? "Unable to create this task.");
+      setActiveJob(data as Job); setJobs((current) => [data as Job, ...current.filter((item) => item.id !== data.id)]);
+      if (provider !== cloudProvider) setCloudProvider(provider);
+      setMessageType("success"); setMessage(provider === "local" ? "Started again with Local Whisper." : "Started again.");
+    } catch (error) { setMessage(error instanceof Error ? error.message : "Unable to create this task."); } finally { setLoading(false); }
+  }
+
   async function openJob(job: Job) {
     setHistoryOpen(false);
     setResultTab("summary");
@@ -373,7 +486,7 @@ export function SonicBriefApp() {
                 <span className="sonic-recent-icon"><SourceIcon source={job.source_type} /></span>
                 <span className="sonic-recent-copy">
                   <strong>{job.title}</strong>
-                  <small>{job.creator_name || sourceLabel(job.source_type)} · {job.status}</small>
+                  <small><span>{job.creator_name || sourceLabel(job.source_type)}</span><StatusBadge status={job.status} /></small>
                 </span>
               </button>
             ))}
@@ -390,7 +503,7 @@ export function SonicBriefApp() {
       </aside>
 
       <section className="sonic-main-workspace">
-        {message && <div className={messageType === "success" ? "sonic-global-message is-success" : "sonic-global-message is-error"} role={messageType === "success" ? "status" : "alert"}>{message}</div>}
+        {message && !newTaskOpen && <div className={messageType === "success" ? "sonic-global-message is-success" : "sonic-global-message is-error"} role={messageType === "success" ? "status" : "alert"}><span>{message}</span><button type="button" onClick={() => setMessage(null)} aria-label="Dismiss message"><X /></button></div>}
 
         {!activeJob ? (
           <div className="sonic-workspace-empty">
@@ -403,27 +516,30 @@ export function SonicBriefApp() {
           <>
             <header className="sonic-job-header">
               <div className="sonic-job-heading">
-                <p className="sonic-result-eyebrow">{activeJob.status === "completed" ? "COMPLETED TRANSCRIPTION" : "SONICBRIEF JOB"}</p>
+                <p className="sonic-result-eyebrow">{activeJob.status === "completed" ? "COMPLETED TRANSCRIPTION" : activeJob.status === "failed" ? "STOPPED" : activeJob.status === "cancelled" ? "CANCELLED" : "IN PROGRESS"}</p>
                 <h1>{activeJob.title}</h1>
                 <div className="sonic-job-meta">
                   <span>{sourceLabel(activeJob.source_type)}</span>
                   {activeJob.creator_name && <span>Creator: {activeJob.creator_name}</span>}
                   {activeJob.duration != null && <span>{formatTime(activeJob.duration)}</span>}
-                  {activeJob.language && <span>{activeJob.language}</span>}
-                  {activeJob.engine && <span>{activeJob.engine}</span>}
+                  {activeJob.language && <span>{languageLabel(activeJob.language)}</span>}
+                  {activeJob.engine && <span>{engineLabel(activeJob.engine)}</span>}
+                  {activeJob.source_url && <a href={activeJob.source_url} target="_blank" rel="noreferrer">Open source</a>}
                 </div>
               </div>
 
               <div className="sonic-job-header-actions">
                 {activeJob.status === "completed" && (
-                  <>
-                    <Button variant="outline" size="sm" onClick={regenerateSummary} disabled={loading}>
-                      <RefreshCw className={loading ? "animate-spin" : ""} />Regenerate
-                    </Button>
-                    <Button variant="outline" size="sm" onClick={() => window.open(API_BASE + "/api/jobs/" + activeJob.id + "/export/txt", "_blank")}>
-                      <FileText />Export TXT
-                    </Button>
-                  </>
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button variant="outline" size="sm"><Download />Export<ChevronDown /></Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem onSelect={() => window.open(API_BASE + "/api/jobs/" + activeJob.id + "/export/txt", "_blank")}><FileText />Transcript · TXT</DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => window.open(API_BASE + "/api/jobs/" + activeJob.id + "/export/srt", "_blank")}><FileText />Subtitles · SRT</DropdownMenuItem>
+                      <DropdownMenuItem onSelect={() => window.open(API_BASE + "/api/jobs/" + activeJob.id + "/export/json", "_blank")}><FileText />Everything · JSON</DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 )}
               </div>
             </header>
@@ -478,9 +594,9 @@ export function SonicBriefApp() {
 
                 <section className="sonic-result-workspace">
                   <div className="sonic-result-tabs" role="tablist" aria-label="Job result views">
-                    <button type="button" className={resultTab === "summary" ? "is-active" : ""} onClick={() => setResultTab("summary")}>Summary</button>
-                    <button type="button" className={resultTab === "transcript" ? "is-active" : ""} onClick={() => setResultTab("transcript")}>Transcript</button>
-                    <button type="button" className={resultTab === "details" ? "is-active" : ""} onClick={() => setResultTab("details")}>Details</button>
+                    <button type="button" role="tab" aria-selected={resultTab === "summary"} className={resultTab === "summary" ? "is-active" : ""} onClick={() => setResultTab("summary")}>Summary</button>
+                    <button type="button" role="tab" aria-selected={resultTab === "transcript"} className={resultTab === "transcript" ? "is-active" : ""} onClick={() => setResultTab("transcript")}>Transcript<span className="sonic-tab-count">{(activeJob.transcript ?? []).length || ""}</span></button>
+                    <button type="button" role="tab" aria-selected={resultTab === "details"} className={resultTab === "details" ? "is-active" : ""} onClick={() => setResultTab("details")}>Details</button>
                   </div>
 
                   {resultTab === "summary" && (
@@ -488,7 +604,10 @@ export function SonicBriefApp() {
                       <article className="sonic-summary-document">
                         <div className="sonic-summary-document-head">
                           <div><p className="sonic-result-eyebrow"><Languages />简体中文</p><h2>Summary</h2></div>
-                          <Button variant="outline" size="sm" onClick={regenerateSummary} disabled={loading}><RefreshCw className={loading ? "animate-spin" : ""} />Regenerate</Button>
+                          <div className="sonic-summary-head-actions">
+                            <Button variant="ghost" size="sm" onClick={() => void copySummary()} disabled={!activeJob.summary}>{summaryCopied ? <Check /> : <Copy />}{summaryCopied ? "Copied" : "Copy"}</Button>
+                            <Button variant="outline" size="sm" onClick={regenerateSummary} disabled={loading}><RefreshCw className={loading ? "animate-spin" : ""} />Regenerate</Button>
+                          </div>
                         </div>
                         <details className="sonic-summary-options">
                           <summary>Summary options · {summaryStyleLabel(summaryStyle)}</summary>
@@ -517,7 +636,7 @@ export function SonicBriefApp() {
                           </div>
                         </details>
                         <div className="sonic-summary-copy">
-                          {activeJob.summary ? <SummaryMarkdown content={activeJob.summary} /> : <p>No summary was generated. Add a Gemini API key, then regenerate.</p>}
+                          {activeJob.summary ? <SummaryMarkdown content={activeJob.summary} onSeek={seekTranscript} /> : <p>No summary was generated. Add a Gemini API key, then regenerate.</p>}
                         </div>
                       </article>
                     </div>
@@ -528,18 +647,18 @@ export function SonicBriefApp() {
                       <div className="sonic-transcript-toolbar">
                         <div>
                           <h2>Transcript</h2>
-                          <p>{(activeJob.transcript ?? []).length} timestamped segments</p>
+                          <p>{transcriptQuery.trim() ? `${filteredTranscript.length} of ${(activeJob.transcript ?? []).length} segments match` : `${(activeJob.transcript ?? []).length} timestamped segments`}</p>
                         </div>
                         <div className="sonic-transcript-tools">
-                          <label className="sonic-search-field"><Search /><input value={transcriptQuery} onChange={(event) => setTranscriptQuery(event.target.value)} placeholder="Search transcript…" /></label>
+                          <label className="sonic-search-field"><Search /><input value={transcriptQuery} onChange={(event) => { setTranscriptQuery(event.target.value); setFocusedSegment(null); }} placeholder="Search transcript…" />{transcriptQuery && <button type="button" onClick={() => setTranscriptQuery("")} aria-label="Clear transcript search"><X /></button>}</label>
                           <Button variant="outline" size="sm" onClick={copyTranscript} disabled={!timestampedTranscript}>{transcriptCopied ? <Check /> : <Copy />}{transcriptCopied ? "Copied" : "Copy entire transcript"}</Button>
                         </div>
                       </div>
-                      <div className="sonic-transcript">
-                        {filteredTranscript.length ? filteredTranscript.map((segment, index) => (
-                          <article key={segment.start + "-" + index}>
+                      <div className="sonic-transcript" ref={transcriptRef}>
+                        {filteredTranscript.length ? filteredTranscript.map((segment) => (
+                          <article key={segment.start + "-" + segment.index} data-segment={segment.index} className={focusedSegment === segment.index ? "is-focused" : ""}>
                             <time>{formatTime(segment.start)}</time>
-                            <div>{segment.speaker && <strong>{segment.speaker}</strong>}<p>{segment.text}</p></div>
+                            <div>{segment.speaker && <strong>{segment.speaker}</strong>}<p>{highlightMatches(segment.text, transcriptQuery)}</p></div>
                           </article>
                         )) : <div className="sonic-no-results">No transcript segments match your search.</div>}
                       </div>
@@ -552,9 +671,9 @@ export function SonicBriefApp() {
                         <div><span>Source</span><strong>{sourceLabel(activeJob.source_type)}</strong></div>
                         <div><span>Creator / Channel</span><strong>{activeJob.creator_name || "Not available"}</strong></div>
                         <div><span>Duration</span><strong>{activeJob.duration ? formatTime(activeJob.duration) : "—"}</strong></div>
-                        <div><span>Transcript language</span><strong>{activeJob.language || "—"}</strong></div>
+                        <div><span>Transcript language</span><strong>{languageLabel(activeJob.language) || "—"}</strong></div>
                         <div><span>Transcription model</span><strong>{activeJob.model_name || "—"}</strong></div>
-                        <div><span>Processing engine</span><strong>{activeJob.engine || "—"}</strong></div>
+                        <div><span>Processing engine</span><strong>{engineLabel(activeJob.engine) || "—"}</strong></div>
                         <div><span>Speaker detection</span><strong>{activeJob.diarization_enabled ? (health?.diarization_configured ? "Enabled" : "Requested · HF token unavailable") : "Disabled"}</strong></div>
                         <div><span>Created</span><strong>{formatDate(activeJob.created_at)}</strong></div>
                       </div>
@@ -565,7 +684,15 @@ export function SonicBriefApp() {
             ) : (
               <section className="sonic-processing-card is-error-state">
                 <RotateCcw />
-                <div><strong>{activeJob.status === "cancelled" ? "Processing cancelled" : "Processing stopped"}</strong><p>{activeJob.error || "This job did not complete."}</p></div>
+                <div>
+                  <strong>{activeJob.status === "cancelled" ? "Processing cancelled" : "Processing stopped"}</strong>
+                  <p>{activeJob.error || "This job did not complete."}</p>
+                  <div className="sonic-error-actions">
+                    {activeJob.source_url && <Button size="sm" onClick={() => void retryJob(activeJob)} disabled={loading || !health}><RotateCcw />Try again</Button>}
+                    {activeJob.source_url && isGroqQuotaError(activeJob.error) && <Button size="sm" variant="outline" onClick={() => void retryJob(activeJob, "local")} disabled={loading || !health}><AudioLines />Use Local Whisper</Button>}
+                    <Button size="sm" variant={activeJob.source_url ? "ghost" : "default"} onClick={() => { setMessage(null); setNewTaskOpen(true); }}><Plus />New transcription</Button>
+                  </div>
+                </div>
               </section>
             )}
           </>
@@ -609,7 +736,7 @@ export function SonicBriefApp() {
                 )}
                 {cloudProvider === "groq" && (
                   <div className="sonic-config-grid">
-                    <div><Label htmlFor="groq-model">Groq model</Label><Select value={groqModel} onValueChange={setGroqModel}><SelectTrigger id="groq-model" className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="whisper-large-v3-turbo">Turbo · faster & cheaper</SelectItem><SelectItem value="whisper-large-v3">Large v3 · quality</SelectItem></SelectContent></Select><p className="sonic-source-help">Audio is uploaded to Groq for transcription.{health?.groq_configured ? "" : " Add your Groq API key in Settings first."}</p></div>
+                    <div><Label htmlFor="groq-model">Groq model</Label><Select value={groqModel} onValueChange={setGroqModel}><SelectTrigger id="groq-model" className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="whisper-large-v3-turbo">Turbo · faster & cheaper</SelectItem><SelectItem value="whisper-large-v3">Large v3 · quality</SelectItem></SelectContent></Select><p className="sonic-source-help">Audio is uploaded to Groq for transcription.{health?.groq_configured ? "" : " Add your Groq API key in Settings first."} Groq&apos;s published base limit is 30 minutes of audio per hour and 2 hours per day; longer jobs wait for the quota to refill (up to 15 minutes), then stop with a clear message.</p></div>
                   </div>
                 )}
                 {cloudProvider === "gemini" && (
@@ -674,7 +801,7 @@ export function SonicBriefApp() {
                   <button type="button" className="sonic-history-browser-select" onClick={() => void openJob(job)}>
                     <span className="sonic-source-icon"><SourceIcon source={job.source_type} /></span>
                     <span className="sonic-history-main"><strong>{job.title}</strong><small>{job.creator_name || sourceLabel(job.source_type)} · {formatDate(job.created_at)}</small></span>
-                    <span className={"sonic-job-state is-" + job.status}>{job.status === "processing" && <LoaderCircle className="animate-spin" />}{job.status}</span>
+                    <span className="sonic-job-state"><StatusBadge status={job.status} /></span>
                     <span className="sonic-history-duration">{job.duration ? formatTime(job.duration) : "—"}</span>
                   </button>
                   <DropdownMenu>

@@ -326,6 +326,16 @@ private fun ProviderCard(
                 onClick = { onSelectProvider(dev.sonicbrief.app.domain.model.ProcessingProvider.GROQ) },
             )
         }
+        if (provider == dev.sonicbrief.app.domain.model.ProcessingProvider.GROQ) {
+            Spacer(Modifier.height(12.dp))
+            Text(
+                "A free Groq key can send about 30 minutes of audio an hour and 2 hours a day. " +
+                    "When a long job reaches the limit, SonicBrief waits up to 15 minutes and shows a countdown, " +
+                    "then stops and says when to try again.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
         Spacer(Modifier.height(12.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
