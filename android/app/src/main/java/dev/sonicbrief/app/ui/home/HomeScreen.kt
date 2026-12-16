@@ -693,20 +693,25 @@ private fun RecentJobRow(job: Job, onClick: () -> Unit, onRetry: () -> Unit) {
         }
         if (job.status == JobStatus.FAILED && job.errorMessage != null) {
             Spacer(Modifier.height(10.dp))
+            // Four lines leave room for the whole reason and what to do next, such as which
+            // Groq limit was reached and when the key can send again.
             Text(
                 job.errorMessage,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
-                maxLines = 2,
+                maxLines = 4,
                 overflow = TextOverflow.Ellipsis,
             )
             if (job.sourceUrl != null) {
-                Spacer(Modifier.height(6.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
                     "Retry",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.clickable(onClick = onRetry),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onRetry)
+                        .padding(vertical = 10.dp, horizontal = 4.dp),
                 )
             }
         }

@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -40,8 +41,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -69,6 +72,8 @@ import dev.sonicbrief.app.ui.components.pillTone
 import dev.sonicbrief.app.ui.icons.SonicIcons
 import dev.sonicbrief.app.ui.theme.BrandGradient
 import java.time.ZoneId
+import java.util.Locale
+import kotlinx.coroutines.delay
 import java.time.format.DateTimeFormatter
 import java.util.UUID
 
@@ -97,6 +102,31 @@ fun JobDetailScreen(
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
     var section by rememberSaveable { mutableStateOf(DetailTab.SUMMARY) }
+    val listState = rememberLazyListState()
+
+    // Android 12 and older show nothing when text lands on the clipboard, so say it here.
+    var copied by remember { mutableStateOf<DetailTab?>(null) }
+    LaunchedEffect(copied) {
+        if (copied != null) {
+            delay(2_000)
+            copied = null
+        }
+    }
+
+    // Previous / Next should bring the matching segment into view, not just outline it.
+    val currentMatchSegment = state.searchMatches.getOrNull(state.currentMatch)?.segmentIndex
+    LaunchedEffect(currentMatchSegment, section) {
+        if (section != DetailTab.TRANSCRIPT || currentMatchSegment == null) return@LaunchedEffect
+        val position = state.editableSegments.indexOfFirst { it.sequence == currentMatchSegment }
+        if (position < 0) return@LaunchedEffect
+        // Items above the segments: hero, optional error, message and summary warning, tabs, tools.
+        val leading = 1 +
+            (if (state.error != null) 1 else 0) +
+            (if (state.message != null) 1 else 0) +
+            (if (job?.summaryFailed == true && latestSummary == null) 1 else 0) +
+            2
+        listState.animateScrollToItem(leading + position)
+    }
 
     fun shareText(text: String, mime: String = "text/plain") {
         context.startActivity(
@@ -111,6 +141,7 @@ fun JobDetailScreen(
     }
 
     LazyColumn(
+        state = listState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 40.dp),
         verticalArrangement = Arrangement.spacedBy(0.dp),
@@ -174,7 +205,11 @@ fun JobDetailScreen(
 
         if (state.transcripts.isNotEmpty()) {
             item {
-                SegmentedTabs(selected = section, onSelect = { section = it })
+                SegmentedTabs(
+                    selected = section,
+                    onSelect = { section = it },
+                    transcriptCount = state.editableSegments.size,
+                )
             }
 
             when (section) {
@@ -188,7 +223,11 @@ fun JobDetailScreen(
                             onSummaryLanguageChange = onSummaryLanguageChange,
                             onSummaryInstructionsChange = onSummaryInstructionsChange,
                             onRegenerateSummary = onRegenerateSummary,
-                            onCopy = { clipboard.setText(AnnotatedString(latestSummary?.content.orEmpty())) },
+                            copied = copied == DetailTab.SUMMARY,
+                            onCopy = {
+                                clipboard.setText(AnnotatedString(latestSummary?.content.orEmpty()))
+                                copied = DetailTab.SUMMARY
+                            },
                             onShareTxt = { shareText(latestSummary?.content.orEmpty()) },
                             onShareMarkdown = {
                                 shareText(
@@ -211,7 +250,11 @@ fun JobDetailScreen(
                             onSelectTranscript = onSelectTranscript,
                             onDiscardEdits = onDiscardEdits,
                             onSaveRevision = onSaveRevision,
-                            onCopy = { clipboard.setText(AnnotatedString(selectedTranscript?.asPlainText().orEmpty())) },
+                            copied = copied == DetailTab.TRANSCRIPT,
+                            onCopy = {
+                                clipboard.setText(AnnotatedString(selectedTranscript?.asPlainText().orEmpty()))
+                                copied = DetailTab.TRANSCRIPT
+                            },
                             onShareTimestamped = { shareText(selectedTranscript?.asTimestampedText().orEmpty()) },
                             onShareMarkdown = {
                                 shareText(selectedTranscript?.asMarkdown().orEmpty(), "text/markdown")
@@ -359,7 +402,7 @@ private fun DetailHero(
 }
 
 @Composable
-private fun SegmentedTabs(selected: DetailTab, onSelect: (DetailTab) -> Unit) {
+private fun SegmentedTabs(selected: DetailTab, onSelect: (DetailTab) -> Unit, transcriptCount: Int) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -381,7 +424,7 @@ private fun SegmentedTabs(selected: DetailTab, onSelect: (DetailTab) -> Unit) {
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    tab.label,
+                    if (tab == DetailTab.TRANSCRIPT && transcriptCount > 0) "${tab.label} · $transcriptCount" else tab.label,
                     style = MaterialTheme.typography.labelLarge,
                     color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -399,6 +442,7 @@ private fun SummarySection(
     onSummaryLanguageChange: (String) -> Unit,
     onSummaryInstructionsChange: (String) -> Unit,
     onRegenerateSummary: () -> Unit,
+    copied: Boolean,
     onCopy: () -> Unit,
     onShareTxt: () -> Unit,
     onShareMarkdown: () -> Unit,
@@ -437,7 +481,7 @@ private fun SummarySection(
                         Column(Modifier.weight(1f)) {
                             Text("Summary", style = MaterialTheme.typography.titleMedium)
                             Text(
-                                "${latestSummary.language} · revision ${latestSummary.transcriptRevision}",
+                                "${languageName(latestSummary.language)} · revision ${latestSummary.transcriptRevision}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -451,7 +495,12 @@ private fun SummarySection(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    ExportAction("Copy", SonicIcons.Copy, onCopy, Modifier.weight(1f))
+                    ExportAction(
+                        if (copied) "Copied" else "Copy",
+                        if (copied) Icons.Filled.Check else SonicIcons.Copy,
+                        onCopy,
+                        Modifier.weight(1f),
+                    )
                     ExportAction("TXT", SonicIcons.FileText, onShareTxt, Modifier.weight(1f))
                     ExportAction("Markdown", SonicIcons.Download, onShareMarkdown, Modifier.weight(1f))
                 }
@@ -596,6 +645,7 @@ private fun TranscriptSection(
     onSelectTranscript: (UUID) -> Unit,
     onDiscardEdits: () -> Unit,
     onSaveRevision: () -> Unit,
+    copied: Boolean,
     onCopy: () -> Unit,
     onShareTimestamped: () -> Unit,
     onShareMarkdown: () -> Unit,
@@ -615,7 +665,8 @@ private fun TranscriptSection(
                 trailingIcon = if (state.searchQuery.isNotBlank()) {
                     {
                         Text(
-                            "${state.searchMatches.size}",
+                            if (state.searchMatches.isEmpty()) "No matches"
+                            else "${state.currentMatch + 1} of ${state.searchMatches.size}",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(end = 12.dp),
@@ -678,7 +729,11 @@ private fun TranscriptSection(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    OutlineChip("Copy", SonicIcons.Copy, onCopy)
+                    OutlineChip(
+                        if (copied) "Copied" else "Copy",
+                        if (copied) Icons.Filled.Check else SonicIcons.Copy,
+                        onCopy,
+                    )
                     OutlineChip("TXT", SonicIcons.FileText, onShareTimestamped)
                     OutlineChip("Markdown", SonicIcons.Download, onShareMarkdown)
                     OutlineChip("SRT", SonicIcons.Timer, onShareSrt)
@@ -687,19 +742,21 @@ private fun TranscriptSection(
             }
         }
 
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            StyledAction(
-                text = if (state.savingRevision) "Saving…" else "Save revision",
-                primary = true,
-                enabled = state.canSaveRevision,
-                onClick = onSaveRevision,
-            )
-            StyledAction(
-                text = "Discard",
-                primary = false,
-                enabled = state.hasUnsavedChanges && !state.savingRevision,
-                onClick = onDiscardEdits,
-            )
+        if (state.hasUnsavedChanges || state.savingRevision) {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                StyledAction(
+                    text = if (state.savingRevision) "Saving…" else "Save revision",
+                    primary = true,
+                    enabled = state.canSaveRevision,
+                    onClick = onSaveRevision,
+                )
+                StyledAction(
+                    text = "Discard",
+                    primary = false,
+                    enabled = state.hasUnsavedChanges && !state.savingRevision,
+                    onClick = onDiscardEdits,
+                )
+            }
         }
 
         SectionLabel("Segments", trailing = {
@@ -866,6 +923,14 @@ private fun FeedbackRow(message: String, isError: Boolean) {
         Spacer(Modifier.width(10.dp))
         Text(message, style = MaterialTheme.typography.bodySmall, color = content)
     }
+}
+
+/** "zh-CN" reads as "Chinese (China)"; free text such as "English" is kept as typed. */
+private fun languageName(code: String): String {
+    val trimmed = code.trim()
+    if (trimmed.isEmpty() || trimmed.equals("auto", ignoreCase = true) || trimmed == "und") return "Auto language"
+    val name = Locale.forLanguageTag(trimmed).getDisplayName(Locale.ENGLISH)
+    return if (name.isBlank() || name.equals(trimmed, ignoreCase = true)) trimmed else name
 }
 
 private fun transcriptSourceLabel(kind: TranscriptSourceKind): String = when (kind) {

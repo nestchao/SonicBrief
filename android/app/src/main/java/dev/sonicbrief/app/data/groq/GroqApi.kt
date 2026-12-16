@@ -26,6 +26,8 @@ class GroqException(
     val code: String?,
     message: String,
     internal var retryAfterMs: Long? = null,
+    /** What Groq said about the limit on a 429, parsed from its full (untruncated) message. */
+    val rateLimit: GroqRateLimits.RateLimit? = null,
 ) : IOException(message)
 
 data class GroqSegment(
@@ -65,6 +67,7 @@ class GroqApi @Inject constructor() {
         mimeType: String,
         model: String,
         languageHint: String?,
+        onWait: suspend (label: String) -> Unit = {},
     ): GroqTranscription {
         val fileBody = file.asRequestBody(mimeType.toMediaType())
         val multipart = MultipartBody.Builder().setType(MultipartBody.FORM)
@@ -78,7 +81,7 @@ class GroqApi @Inject constructor() {
         val request = bearer(apiKey, "$BASE/openai/v1/audio/transcriptions")
             .post(multipart.build())
             .build()
-        val raw = withRetry { call(request) { it.body?.string().orEmpty() } }
+        val raw = withRetry(onWait) { call(request) { it.body?.string().orEmpty() } }
         return GroqJson.parseVerbose(raw)
     }
 
@@ -87,18 +90,41 @@ class GroqApi @Inject constructor() {
 
     private suspend fun execute(request: Request): String = withRetry { call(request) { it.body?.string().orEmpty() } }
 
-    private suspend fun <T> withRetry(block: suspend () -> T): T {
+    private suspend fun <T> withRetry(
+        onWait: suspend (label: String) -> Unit = {},
+        block: suspend () -> T,
+    ): T {
         var attempt = 0
+        var quotaWaits = 0
         while (true) {
             try {
                 return block()
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (failure: GroqException) {
-                val waitMs = retryDelayMs(failure, attempt)
-                if (waitMs == null || attempt >= MAX_ATTEMPTS - 1) throw failure
-                delay(waitMs)
-                attempt++
+            } catch (limited: GroqException) {
+                if (limited.statusCode != 429) {
+                    val waitMs = retryDelayMs(limited, attempt)
+                    if (waitMs == null || attempt >= MAX_ATTEMPTS - 1) throw limited
+                    delay(waitMs)
+                    attempt++
+                    continue
+                }
+                // A rate limit says how long to wait. Sit it out when it is short enough, with a
+                // countdown in the progress card, and don't count the wait as a failed attempt.
+                val info = limited.rateLimit ?: GroqRateLimits.parse("", limited.retryAfterMs)
+                val waitMs = GroqRateLimits.planWaitMs(
+                    info,
+                    quotaWaits,
+                    RETRY_DELAYS_MS[quotaWaits.coerceAtMost(RETRY_DELAYS_MS.lastIndex)],
+                ) ?: throw limited
+                quotaWaits++
+                var remaining = waitMs
+                while (remaining > 0) {
+                    onWait(GroqRateLimits.waitingLabel(info, remaining))
+                    val step = minOf(remaining, WAIT_TICK_MS)
+                    delay(step)
+                    remaining -= step
+                }
             } catch (io: IOException) {
                 // Transient transport failure (socket reset, timeout, ...).
                 if (attempt >= MAX_ATTEMPTS - 1) throw io
@@ -109,7 +135,7 @@ class GroqApi @Inject constructor() {
     }
 
     private fun retryDelayMs(failure: GroqException, attempt: Int): Long? {
-        if (failure.statusCode == 429 || failure.statusCode >= 500) {
+        if (failure.statusCode >= 500) {
             // Honor Retry-After when the provider sends one (seconds or HTTP-date are both seen in the wild).
             failure.retryAfterMs?.let { return it.coerceIn(1_000, 60_000) }
             return RETRY_DELAYS_MS[attempt.coerceAtMost(RETRY_DELAYS_MS.lastIndex)]
@@ -131,8 +157,17 @@ class GroqApi @Inject constructor() {
                         try {
                             if (!it.isSuccessful) {
                                 val body = it.body?.string().orEmpty()
-                                throw GroqException(it.code, errorCode(body), errorMessage(body, it.code))
-                                    .also { ex -> ex.retryAfterMs = it.header("Retry-After")?.let(::parseRetryAfterMs) }
+                                val retryAfterMs = it.header("Retry-After")?.let(::parseRetryAfterMs)
+                                val rateLimit = if (it.code == 429) {
+                                    GroqRateLimits.parse(fullErrorMessage(body), retryAfterMs)
+                                } else null
+                                throw GroqException(
+                                    it.code,
+                                    errorCode(body),
+                                    errorMessage(body, it.code),
+                                    retryAfterMs,
+                                    rateLimit,
+                                )
                             }
                             continuation.resume(read(it))
                         } catch (t: Throwable) {
@@ -147,17 +182,18 @@ class GroqApi @Inject constructor() {
         JSONObject(body).getJSONObject("error").optString("code").takeIf { it.isNotBlank() }
     }.getOrNull()
 
-    private fun errorMessage(body: String, status: Int): String {
-        val detail = runCatching {
-            JSONObject(body).getJSONObject("error").optString("message", body)
-        }.getOrDefault(body).take(400)
-        return "Groq HTTP $status: $detail"
-    }
+    private fun fullErrorMessage(body: String): String = runCatching {
+        JSONObject(body).getJSONObject("error").optString("message", body)
+    }.getOrDefault(body)
+
+    private fun errorMessage(body: String, status: Int): String =
+        "Groq HTTP $status: ${fullErrorMessage(body).take(400)}"
 
     private companion object {
         const val BASE = "https://api.groq.com"
         const val MAX_ATTEMPTS = 4
         val RETRY_DELAYS_MS = longArrayOf(2_000, 5_000, 15_000)
+        const val WAIT_TICK_MS = 5_000L
     }
 }
 

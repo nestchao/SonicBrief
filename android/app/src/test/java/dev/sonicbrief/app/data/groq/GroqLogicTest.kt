@@ -123,7 +123,7 @@ class GroqLogicTest {
     @Test
     fun errorMessagesAreActionableAndKeySafe() {
         assertTrue(GroqErrors.userMessage(GroqException(401, "invalid_api_key", "Groq HTTP 401: bad")).contains("API key"))
-        assertTrue(GroqErrors.userMessage(GroqException(429, "rate_limit_exceeded", "Groq HTTP 429: slow")).contains("rate-limiting"))
+        assertTrue(GroqErrors.userMessage(GroqException(429, "rate_limit_exceeded", "Groq HTTP 429: slow")).contains("limiting this API key"))
         assertTrue(GroqErrors.userMessage(GroqException(413, "too large", "Groq HTTP 413")).contains("too large"))
         val keyProblem = GroqException(401, null, "Groq HTTP 401")
         assertTrue(GroqErrors.isKeyProblem(keyProblem))
